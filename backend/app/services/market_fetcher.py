@@ -11,11 +11,13 @@
 """
 
 import logging
+import os
 import platform
 import re
 import subprocess
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import akshare as ak
 import httpx
@@ -23,7 +25,7 @@ import pandas as pd
 
 from app.core.config import get_settings
 from app.repositories import price_repo
-from app.services.network_proxy_state import build_route_env, outbound_route_env
+from app.services.network_proxy_state import build_route_env, get_route_policies, outbound_route_env
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -33,6 +35,8 @@ _fund_daily_cache_df: pd.DataFrame | None = None
 _fund_daily_cache_expires_at: float = 0.0
 AGENT_BROWSER_CONNECT_RETRIES = 2
 AGENT_BROWSER_CONNECT_RETRY_SECONDS = 2
+AGENT_BROWSER_IDLE_TIMEOUT_MS = "300000"
+AGENT_BROWSER_PROFILE_ROOT = Path(settings.DB_PATH).resolve().parent / "agent_browser_profiles"
 YAHOO_SNAPSHOT_RETRIES = 6
 YAHOO_SNAPSHOT_RETRY_SECONDS = 2
 
@@ -70,18 +74,36 @@ def _fetch_hk_stock_akshare(code: str) -> dict | None:
         return None
 
 
+def _agent_browser_session_name(source: str) -> str:
+    route = get_route_policies().get(source, "DIRECT")
+    return f"hfinance-{source.lower()}-{route.lower()}"
+
+
 def _agent_browser_cli(*args: str, source: str = "DIRECT") -> str:
-    """调用全局 agent-browser CLI，Linux 下附加 no-sandbox 参数。"""
-    cmd = ["agent-browser"]
+    """调用全局 agent-browser CLI，按数据源与路由隔离常驻会话与缓存目录。"""
+    session_name = _agent_browser_session_name(source)
+    profile_dir = AGENT_BROWSER_PROFILE_ROOT / session_name
+    os.makedirs(profile_dir, exist_ok=True)
+
+    cmd = [
+        "agent-browser",
+        "--session",
+        session_name,
+        "--profile",
+        str(profile_dir),
+    ]
     if platform.system() == "Linux":
         cmd.extend(["--args", "--no-sandbox"])
     cmd.extend(args)
+
+    env = build_route_env(source)
+    env.setdefault("AGENT_BROWSER_IDLE_TIMEOUT_MS", AGENT_BROWSER_IDLE_TIMEOUT_MS)
 
     for attempt in range(AGENT_BROWSER_CONNECT_RETRIES + 1):
         result = subprocess.run(
             cmd,
             capture_output=True,
-            env=build_route_env(source),
+            env=env,
             text=True,
             timeout=settings.MARKET_FETCH_TIMEOUT,
         )
@@ -196,11 +218,6 @@ def _fetch_hk_stock_tencent(code: str) -> dict | None:
     except Exception as e:
         logger.error(f"腾讯网获取港股 {code} 行情失败: {e}")
         return None
-    finally:
-        try:
-            _agent_browser_cli("close")
-        except Exception:
-            pass
 
 
 def _fetch_hk_stock_futu(code: str) -> dict | None:
@@ -218,7 +235,7 @@ def _fetch_hk_stock_futu(code: str) -> dict | None:
         time.sleep(3)
 
         # 3. 获取页面快照文本
-        snap_text = _agent_browser_cli("snapshot")
+        snap_text = _agent_browser_cli("snapshot", source="FUTU")
 
         # 4. 用富途页面结构提取最新价和涨幅
         pattern = (
@@ -251,11 +268,6 @@ def _fetch_hk_stock_futu(code: str) -> dict | None:
     except Exception as e:
         logger.error(f"富途浏览器获取港股 {code} 行情失败: {e}")
         return None
-    finally:
-        try:
-            _agent_browser_cli("close")
-        except Exception:
-            pass
 
 
 def fetch_hk_stock(code: str) -> dict | None:
@@ -422,11 +434,6 @@ def _fetch_cn_index_xueqiu(symbol: str) -> dict | None:
     except Exception as e:
         logger.error(f"雪球获取指数 {xueqiu_symbol} 行情失败: {e}")
         return None
-    finally:
-        try:
-            _agent_browser_cli("close")
-        except Exception:
-            pass
 
 
 def _fetch_cn_index_eastmoney(symbol: str) -> dict | None:
@@ -471,11 +478,6 @@ def _fetch_cn_index_eastmoney(symbol: str) -> dict | None:
     except Exception as e:
         logger.error(f"东方财富获取指数 {eastmoney_symbol} 行情失败: {e}")
         return None
-    finally:
-        try:
-            _agent_browser_cli("close")
-        except Exception:
-            pass
 
 
 def _parse_cn_index_yahoo_snapshot(snapshot: str, yahoo_symbol: str) -> dict | None:
@@ -529,11 +531,6 @@ def _fetch_cn_index_yahoo(symbol: str) -> dict | None:
     except Exception as e:
         logger.error(f"Yahoo Finance 获取指数 {yahoo_symbol} 失败: {e}")
         return None
-    finally:
-        try:
-            _agent_browser_cli("close")
-        except Exception:
-            pass
 
 
 async def fetch_fund_nav(code: str, currency: str = "CNY", force_refresh: bool = False) -> dict | None:

@@ -29,6 +29,11 @@ def test_agent_browser_cli_passes_proxy_env_when_enabled(monkeypatch):
     assert stdout == "ok"
     assert captured["env"]["HTTP_PROXY"] == VPN_PROXY_URL
     assert captured["env"]["HTTPS_PROXY"] == VPN_PROXY_URL
+    assert captured["env"]["AGENT_BROWSER_IDLE_TIMEOUT_MS"] == market_fetcher.AGENT_BROWSER_IDLE_TIMEOUT_MS
+    assert "--session" in captured["cmd"]
+    assert "--profile" in captured["cmd"]
+    session_idx = captured["cmd"].index("--session")
+    assert captured["cmd"][session_idx + 1] == "hfinance-yahoo-vpn"
 
 
 def test_agent_browser_cli_retries_failed_connection(monkeypatch):
