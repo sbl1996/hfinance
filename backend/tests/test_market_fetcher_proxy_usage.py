@@ -169,3 +169,51 @@ def test_fetch_us_stock_wraps_akshare_call_with_proxy_env(monkeypatch):
     assert captured["symbol"] == "TSLA"
     assert captured["HTTP_PROXY"] is None
     assert captured["HTTPS_PROXY"] is None
+
+
+def test_fetch_hk_stock_tencent_http_parses_quote_and_uses_route(monkeypatch):
+    captured: dict = {}
+    payload = (
+        'v_hk09660="100~地平线机器人-W~09660~3.415~3.455~3.420~92593969.0~0~0~3.415~'
+        '0~0~0~0~0~0~0~0~0~3.415~0~0~0~0~0~0~0~0~0~92593969.0~2026/12/15 16:08:50~'
+        '-0.040~-1.16~3.485~3.355";'
+    ).encode("gbk")
+
+    class DummyResponse:
+        content = payload
+
+        def raise_for_status(self):
+            return None
+
+    def fake_get(url, timeout):
+        captured["url"] = url
+        captured["timeout"] = timeout
+        captured["HTTP_PROXY"] = os.environ.get("HTTP_PROXY")
+        captured["HTTPS_PROXY"] = os.environ.get("HTTPS_PROXY")
+        return DummyResponse()
+
+    monkeypatch.setattr(market_fetcher.httpx, "get", fake_get)
+
+    result = market_fetcher._fetch_hk_stock_tencent_http("9660")
+
+    assert result == {
+        "price": 3.415,
+        "price_date": "2026-12-15",
+        "currency": "HKD",
+        "growth_rate": -0.0116,
+    }
+    assert captured["url"] == "https://qt.gtimg.cn/q=hk09660"
+    assert captured["HTTP_PROXY"] is None
+    assert captured["HTTPS_PROXY"] is None
+
+
+def test_fetch_hk_stock_prefers_tencent_http_before_browser(monkeypatch):
+    expected = {"price": 3.415, "price_date": "2026-12-15", "currency": "HKD", "growth_rate": -0.0116}
+    monkeypatch.setattr(market_fetcher, "_fetch_hk_stock_tencent_http", lambda code: expected)
+    monkeypatch.setattr(
+        market_fetcher,
+        "_fetch_hk_stock_tencent",
+        lambda code: (_ for _ in ()).throw(AssertionError("should not fall back to browser")),
+    )
+
+    assert market_fetcher.fetch_hk_stock("09660") == expected

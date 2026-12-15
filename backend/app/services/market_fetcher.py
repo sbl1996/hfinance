@@ -18,6 +18,7 @@ import time
 from datetime import datetime, timedelta
 
 import akshare as ak
+import httpx
 import pandas as pd
 
 from app.core.config import get_settings
@@ -101,6 +102,53 @@ def _agent_browser_cli(*args: str, source: str = "DIRECT") -> str:
         time.sleep(AGENT_BROWSER_CONNECT_RETRY_SECONDS)
 
     raise AssertionError("unreachable")
+
+
+def _fetch_hk_stock_tencent_http(code: str) -> dict | None:
+    """
+    通过腾讯财经 HTTP 行情接口 (qt.gtimg.cn) 获取港股实时价格。
+    :param code: 港股代码，如 "00700"
+    :return: {"price": float, "price_date": str, "currency": "HKD", "growth_rate": float} 或 None
+    """
+    symbol = f"hk{code.zfill(5)}"
+    url = f"https://qt.gtimg.cn/q={symbol}"
+    try:
+        with outbound_route_env("TENCENT"):
+            resp = httpx.get(url, timeout=min(settings.MARKET_FETCH_TIMEOUT, 10))
+            resp.raise_for_status()
+        text = resp.content.decode("gbk", errors="replace")
+        match = re.search(rf'v_{re.escape(symbol)}="([^"]+)"', text)
+        if not match:
+            logger.warning("腾讯 HTTP 接口未返回港股 %s 数据: %s", code, text[:120])
+            return None
+
+        parts = match.group(1).split("~")
+        if len(parts) <= 32:
+            logger.warning("腾讯 HTTP 接口港股 %s 字段不足: %s", code, len(parts))
+            return None
+
+        latest_price = float(parts[3])
+        if latest_price <= 0:
+            logger.warning("腾讯 HTTP 接口港股 %s 价格无效: %s", code, parts[3])
+            return None
+
+        growth_rate = float(parts[32]) / 100 if parts[32] else 0.0
+        raw_dt = parts[30].strip()
+        date_match = re.match(r"(\d{4})/(\d{2})/(\d{2})", raw_dt)
+        price_date = (
+            f"{date_match.group(1)}-{date_match.group(2)}-{date_match.group(3)}"
+            if date_match
+            else datetime.now().strftime("%Y-%m-%d")
+        )
+        return {
+            "price": latest_price,
+            "price_date": price_date,
+            "currency": "HKD",
+            "growth_rate": growth_rate,
+        }
+    except Exception as e:
+        logger.error("腾讯 HTTP 接口获取港股 %s 行情失败: %s", code, e)
+        return None
 
 
 def _fetch_hk_stock_tencent(code: str) -> dict | None:
@@ -213,11 +261,17 @@ def _fetch_hk_stock_futu(code: str) -> dict | None:
 def fetch_hk_stock(code: str) -> dict | None:
     """
     获取港股价格
-    降级顺序：腾讯网 (Tencent) -> 富途网页 (Futu) -> AKShare
+    降级顺序：腾讯 HTTP (qt.gtimg.cn) -> 腾讯网 (Tencent) -> 富途网页 (Futu) -> AKShare
     :param code: 港股代码，如 "00700"
     :return: {"price": float, "price_date": str, "currency": "HKD", "growth_rate": float} 或 None
     """
-    # 1. 尝试腾讯网快速抓取
+    # 1. 优先尝试腾讯 HTTP 行情接口
+    result = _fetch_hk_stock_tencent_http(code)
+    if result is not None:
+        return result
+    logger.info(f"港股 {code} 腾讯 HTTP 接口抓取失败，尝试腾讯网网页抓取")
+
+    # 2. 降级尝试腾讯网快速抓取
     result = _fetch_hk_stock_tencent(code)
     if result is not None:
         return result
